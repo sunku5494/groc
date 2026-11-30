@@ -928,19 +928,23 @@ def find_best_fork_release(fork_name, cve_ids, fix_version, repo_go_version):
 
 def find_latest_fork_security_release(fork_name, cve_ids, fix_version, repo_go_version):
     """
-    Find the LATEST security patch for the base version where CVE was fixed.
-    
+    Find appropriate security patch for CVE with user selection when multiple exist.
+
     Algorithm:
-    1. Filter releases to compatible Go versions (repo Go version or older)
-    2. Find the CVE in any compatible release → extract base version + Go version
-    3. Find ALL security patches for that base version + Go version
-    4. Return the LATEST sec patch (highest published_at)
-    
+    1. Try to find CVE fix for exact repo Go version (e.g., 1.24)
+    2. If not found, fallback to next lower Go version (1.23, 1.22, ...)
+    3. Extract base version from the found CVE fix
+    4. Find ALL cumulative patches for that base version + Go version
+    5. Identify which patch contains the CVE fix
+    6. If newer patches exist, prompt user to choose
+    7. Return selected version
+
     Example:
       Repo needs Go 1.24
-      CVE found in v0.48.0-sec.1 (Go 1.24)
-      Available: v0.48.0-sec.1, sec.2, sec.3, sec.4, sec.5 (all Go 1.24)
-      → Returns v0.48.0-sec.5 (latest cumulative patch)
+      Found: v0.48.0-sec.4 fixes CVE-2026-39830 (Go 1.24)
+      All patches for v0.48.0 + Go 1.24: sec.1, sec.2, sec.3, sec.4, sec.5
+      → Prompt: "CVE fixed in sec.4, but sec.5 available. Choose version?"
+      → Return user's choice
 
     Returns (tag, None) on success or (None, error) on failure.
     """
@@ -969,103 +973,180 @@ def find_latest_fork_security_release(fork_name, cve_ids, fix_version, repo_go_v
         file=sys.stderr,
     )
 
-    # Step 1: Filter releases to compatible Go versions and find CVE
+    # Step 1: Try to find CVE for exact Go version, fallback to lower versions
     cve_found_release = None
-    
-    for release in releases:
-        tag = release.get("tag_name", "")
-        name = release.get("name", "")
-        
-        # Extract Go version
-        go_version = extract_go_version_from_name(name)
-        if not go_version:
-            continue
-        
-        go_version_parts = go_version.split(".")[:2]
-        go_version_normalized = ".".join(go_version_parts)
-        go_ver_tuple = tuple(int(x) for x in go_version_parts)
-        
-        # Check Go version compatibility (same or older)
-        if go_ver_tuple > repo_version_tuple:
-            continue
-        
-        # Check if this release mentions the CVE
-        name_normalized = name.replace("-", " ").replace("  ", " ")
-        for cve in cve_ids:
-            cve_normalized = cve.replace("-", " ")
-            if cve_normalized in name_normalized:
-                cve_found_release = {
-                    "tag": tag,
-                    "name": name,
-                    "go_version": go_version_normalized
-                }
+    target_go_version = None
+
+    # Generate fallback Go versions: 1.24 -> 1.23 -> 1.22 -> ...
+    fallback_versions = []
+    for minor in range(int(repo_go_parts[1]), -1, -1):
+        fallback_versions.append((int(repo_go_parts[0]), minor))
+
+    for target_go_tuple in fallback_versions:
+        target_go_str = f"{target_go_tuple[0]}.{target_go_tuple[1]}"
+
+        for release in releases:
+            tag = release.get("tag_name", "")
+            name = release.get("name", "")
+
+            # Extract Go version
+            go_version = extract_go_version_from_name(name)
+            if not go_version:
+                continue
+
+            go_version_parts = go_version.split(".")[:2]
+            go_version_normalized = ".".join(go_version_parts)
+            go_ver_tuple = tuple(int(x) for x in go_version_parts)
+
+            # Check if this matches our target Go version
+            if go_ver_tuple != target_go_tuple:
+                continue
+
+            # Check if this release mentions the CVE
+            name_normalized = name.replace("-", " ").replace("  ", " ")
+            for cve in cve_ids:
+                cve_normalized = cve.replace("-", " ")
+                if cve_normalized in name_normalized:
+                    cve_found_release = {
+                        "tag": tag,
+                        "name": name,
+                        "go_version": go_version_normalized
+                    }
+                    target_go_version = go_version_normalized
+                    print(
+                        f"[debug] CVE found in release: {tag} (Go {go_version_normalized})",
+                        file=sys.stderr,
+                    )
+                    break
+
+            if cve_found_release:
+                break
+
+        if cve_found_release:
+            if target_go_str != repo_go_major_minor:
                 print(
-                    f"[debug] CVE found in compatible release: {tag} (Go {go_version_normalized})",
+                    f"[INFO] No fix found for Go {repo_go_major_minor}, using Go {target_go_version} instead",
                     file=sys.stderr,
                 )
-                break
-        
-        if cve_found_release:
             break
-    
+
     if not cve_found_release:
-        return None, f"No compatible fork release found for CVE(s): {', '.join(cve_ids)} (Go {repo_go_major_minor} or older)"
-    
+        return None, f"No fork release found for CVE(s): {', '.join(cve_ids)} (Go {repo_go_major_minor} or older)"
+
     # Step 2: Extract base version from the tag where CVE was found
     tag_with_fix = cve_found_release["tag"]
-    base_version_match = re.match(r'^(v[\d.]+)-sec', tag_with_fix)
+    base_version_match = re.match(r'^(v[\d.]+)-sec\.(\d+)', tag_with_fix)
     if not base_version_match:
         return None, f"Could not extract base version from tag: {tag_with_fix}"
-    
+
     base_version = base_version_match.group(1)
-    target_go_version = cve_found_release["go_version"]
-    
+    cve_fix_patch_num = int(base_version_match.group(2))
+
     print(
-        f"[debug] Target: base={base_version} go={target_go_version}",
+        f"[debug] CVE fixed in: base={base_version}, patch=sec.{cve_fix_patch_num}, go={target_go_version}",
         file=sys.stderr,
     )
-    
+
     # Step 3: Find ALL security patches for this base version + Go version
     matching_releases = []
-    
+
     for release in releases:
         tag = release.get("tag_name", "")
         name = release.get("name", "")
         published_at = release.get("published_at", "")
-        
+
         # Check if tag matches base version pattern
         if not tag.startswith(base_version + "-sec"):
             continue
-        
+
         # Check if Go version matches
         go_version = extract_go_version_from_name(name)
         if not go_version:
             continue
-        
+
         go_version_normalized = ".".join(go_version.split(".")[:2])
         if go_version_normalized != target_go_version:
             continue
-        
+
+        # Extract patch number
+        patch_match = re.match(r'^v[\d.]+-sec\.(\d+)', tag)
+        if not patch_match:
+            continue
+
+        patch_num = int(patch_match.group(1))
+
         matching_releases.append({
             "tag": tag,
             "name": name,
-            "published_at": published_at
+            "published_at": published_at,
+            "patch_num": patch_num
         })
-    
+
     if not matching_releases:
         return None, f"No releases found for {base_version} with Go {target_go_version}"
-    
-    # Step 4: Sort by published date and return the LATEST
-    matching_releases.sort(key=lambda x: x["published_at"], reverse=True)
-    latest = matching_releases[0]
-    
+
+    # Step 4: Sort by patch number
+    matching_releases.sort(key=lambda x: x["patch_num"])
+
+    # Step 5: Find the patch that contains the CVE fix
+    cve_fix_release = None
+    for r in matching_releases:
+        if r["patch_num"] == cve_fix_patch_num:
+            cve_fix_release = r
+            break
+
+    if not cve_fix_release:
+        return None, f"CVE fix patch sec.{cve_fix_patch_num} not found in available releases"
+
+    # Step 6: Check if newer patches exist beyond the CVE fix
+    newer_patches = [r for r in matching_releases if r["patch_num"] > cve_fix_patch_num]
+
+    if newer_patches:
+        # Ask user to choose
+        print(
+            f"\n[INFO] CVE {', '.join(cve_ids)} fixed in {base_version}-sec.{cve_fix_patch_num} (Go {target_go_version})",
+            file=sys.stderr,
+        )
+        print(
+            f"[INFO] Newer cumulative patches available: sec.{matching_releases[-1]['patch_num']}",
+            file=sys.stderr,
+        )
+        print(f"\nAvailable patch versions:", file=sys.stderr)
+        for idx, r in enumerate(matching_releases, 1):
+            marker = " ← CVE fixed here" if r["patch_num"] == cve_fix_patch_num else ""
+            print(f"  {idx}. {r['tag']}{marker}", file=sys.stderr)
+
+        while True:
+            try:
+                choice = input(f"\nSelect version (1-{len(matching_releases)}) or press Enter for latest [{matching_releases[-1]['tag']}]: ").strip()
+                if not choice:
+                    selected = matching_releases[-1]
+                    break
+                choice_idx = int(choice) - 1
+                if 0 <= choice_idx < len(matching_releases):
+                    selected = matching_releases[choice_idx]
+                    break
+                else:
+                    print(f"Invalid choice. Please enter 1-{len(matching_releases)}", file=sys.stderr)
+            except (ValueError, KeyboardInterrupt):
+                print(f"Invalid input. Using latest: {matching_releases[-1]['tag']}", file=sys.stderr)
+                selected = matching_releases[-1]
+                break
+    else:
+        # No newer patches, use the CVE fix patch
+        selected = cve_fix_release
+        print(
+            f"[INFO] Using {selected['tag']} (CVE fix patch, no newer versions available for Go {target_go_version})",
+            file=sys.stderr,
+        )
+
     print(
-        f"[INFO] Selected LATEST security patch: {latest['tag']} "
+        f"[INFO] Selected: {selected['tag']} "
         f"({base_version}, Go {target_go_version}, {len(matching_releases)} total patches)",
         file=sys.stderr,
     )
-    
-    return latest["tag"], None
+
+    return selected["tag"], None
 
 
 def fetch_fork_go_requirement(fork_name, fork_version):
@@ -1210,6 +1291,53 @@ def derive_working_branch_name(module, branch):
         branch_version = branch
 
     return f"{vulnpkg}-{branch_version}"
+
+
+def check_if_fix_already_applied(repo_path, module, expected_version, is_fork=True):
+    """
+    Check if the fix is already applied in go.mod.
+
+    Args:
+        repo_path: Path to repository
+        module: Module name (e.g., golang.org/x/crypto)
+        expected_version: Expected version/fork version
+        is_fork: True if checking for fork replacement, False for direct upgrade
+
+    Returns: (is_applied, current_version)
+      - is_applied: True if fix is already applied
+      - current_version: Current version/replacement if found, None otherwise
+    """
+    go_mod_path = Path(repo_path) / "go.mod"
+    if not go_mod_path.exists():
+        return False, None
+
+    # Read go.mod
+    with open(go_mod_path, 'r') as f:
+        content = f.read()
+
+    if is_fork:
+        # Look for: replace golang.org/x/crypto => github.com/openshift-sustaining/crypto v0.48.0-sec.4
+        fork_name = module.split('/')[-1]  # golang.org/x/crypto -> crypto
+        pattern = rf'replace\s+{re.escape(module)}\s+=>\s+github\.com/openshift-sustaining/{fork_name}\s+(v[\d.]+-sec\.\d+)'
+
+        match = re.search(pattern, content)
+        if match:
+            current_version = match.group(1)
+            # Check if current version matches expected
+            if current_version == expected_version:
+                return True, current_version
+    else:
+        # Look for direct module version in require block
+        # Pattern: golang.org/x/crypto v0.53.0
+        pattern = rf'{re.escape(module)}\s+(v[\d.]+)'
+        match = re.search(pattern, content)
+        if match:
+            current_version = match.group(1)
+            # Check if current >= expected (simple string comparison works for semver)
+            if current_version >= expected_version:
+                return True, current_version
+
+    return False, None
 
 
 def setup_branch_and_go_environment(repo_path, branch, module):
@@ -1776,6 +1904,24 @@ def main():
                             "version": fork_version,
                             "go_required": fork_go_required
                         }
+
+                        # Check if fix is already applied in base branch
+                        print(f"[INFO] Step 3d: Checking if fix is already applied in base branch", file=sys.stderr)
+                        is_applied, current_version = check_if_fix_already_applied(local_path, module, fork_version)
+                        if is_applied:
+                            print(f"[SKIP] Fix already applied in base branch {branch}", file=sys.stderr)
+                            print(f"  → Current version: {current_version}", file=sys.stderr)
+                            print(f"  → Expected version: {fork_version}", file=sys.stderr)
+                            results.append({
+                                "branch": branch,
+                                "skipped": True,
+                                "reason": f"Fix already applied (current: {current_version})"
+                            })
+                            # Clean up: delete working branch if created
+                            run(f"git checkout {branch}", local_path)
+                            run(f"git branch -D {working_branch}", local_path)
+                            continue
+
                         # Determine compatibility with this fork
                         status, details = determine_branch_compatibility(repo_go, fix_go_required, fork_info)
                         print(f"[SUCCESS] Step 3 complete: Fork compatibility determined", file=sys.stderr)
@@ -1785,6 +1931,24 @@ def main():
         else:
             # Direct fix is compatible
             print(f"[SUCCESS] Step 3 complete: Direct fix is compatible (no fork needed)", file=sys.stderr)
+
+            # Check if fix is already applied in base branch
+            print(f"[INFO] Step 3d: Checking if fix is already applied in base branch", file=sys.stderr)
+            is_applied, current_version = check_if_fix_already_applied(local_path, module, fix_version, is_fork=False)
+            if is_applied:
+                print(f"[SKIP] Fix already applied in base branch {branch}", file=sys.stderr)
+                print(f"  → Current version: {current_version}", file=sys.stderr)
+                print(f"  → Expected version: {fix_version}", file=sys.stderr)
+                results.append({
+                    "branch": branch,
+                    "skipped": True,
+                    "reason": f"Fix already applied (current: {current_version})"
+                })
+                # Clean up: delete working branch if created
+                run(f"git checkout {branch}", local_path)
+                run(f"git branch -D {working_branch}", local_path)
+                continue
+
             status = "COMPATIBLE"
             details = {
                 "method": "get",
