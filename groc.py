@@ -589,6 +589,103 @@ def commit_changes(repo_path, commit_message, has_vendor, separate_vendor=False)
     return commits, None
 
 
+def commit_changes_per_module(repo_path, module_paths, module, version, cve_ids, method, fork_name=None, ocpbugs=None):
+    """
+    Create separate commits for each module (used for staging modules).
+
+    Args:
+        repo_path: Path to repository
+        module_paths: List of module paths that were modified
+        module: Module name that was fixed
+        version: Version applied
+        cve_ids: List of CVE IDs
+        method: "get" or "replace"
+        fork_name: Fork name if method is "replace"
+        ocpbugs: Optional JIRA bug IDs
+
+    Returns: (commit_hashes, error) where commit_hashes is a list of commit hashes
+    """
+    commits = []
+    cve_list = ", ".join(cve_ids)
+
+    # Sort module paths: submodules first (alphabetically), root ('.') last
+    sorted_paths = sorted(module_paths, key=lambda p: (p == '.', p))
+
+    for module_path in sorted_paths:
+        display_path = "root" if module_path == "." else module_path
+
+        # Build commit message for this specific module
+        if method == "get":
+            msg = f"[{display_path}] Bump {module} to {version} to address {cve_list}"
+        elif method == "replace":
+            fork_path = f"github.com/openshift-sustaining/{fork_name}@{version}"
+            msg = f"[{display_path}] Replace {module} with {fork_path} to address {cve_list}"
+        else:
+            msg = f"[{display_path}] Apply CVE fix for {cve_list}"
+
+        # Prefix with OCPBUGS IDs if provided
+        if ocpbugs:
+            bug_prefix = ",".join(ocpbugs)
+            msg = f"{bug_prefix}: {msg}"
+
+        # Build list of files to commit for this module
+        if module_path == ".":
+            files_to_commit = ["go.mod", "go.sum"]
+            vendor_path = repo_path / "vendor"
+        else:
+            files_to_commit = [
+                f"{module_path}/go.mod",
+                f"{module_path}/go.sum"
+            ]
+            vendor_path = repo_path / module_path / "vendor"
+
+        # Add vendor directory if it exists
+        if vendor_path.exists():
+            if module_path == ".":
+                files_to_commit.append("vendor/")
+            else:
+                files_to_commit.append(f"{module_path}/vendor/")
+
+        # Check if any of these files actually changed
+        success, diff_output, _ = run("git diff --name-only", repo_path)
+        if not diff_output.strip():
+            print(f"[debug] Skipping {display_path}: no changes detected", file=sys.stderr)
+            continue
+
+        # Filter to only files for this module that actually changed
+        changed_files = set(diff_output.strip().split('\n'))
+        files_changed_for_module = []
+
+        for file in files_to_commit:
+            # Check if this file or any file under this directory changed
+            if file.endswith('/'):
+                # Directory - check if any file under it changed
+                if any(f.startswith(file) for f in changed_files):
+                    files_changed_for_module.append(file)
+            else:
+                # File - check exact match
+                if file in changed_files:
+                    files_changed_for_module.append(file)
+
+        if not files_changed_for_module:
+            print(f"[debug] Skipping {display_path}: no relevant changes", file=sys.stderr)
+            continue
+
+        # Create commit for this module
+        print(f"[INFO] Creating commit for {display_path}", file=sys.stderr)
+        commit_hash, error = commit_files(repo_path, files_changed_for_module, msg)
+        if error:
+            return None, error
+        if commit_hash:
+            commits.append(commit_hash)
+            print(f"[SUCCESS] Created commit for {display_path}: {commit_hash}", file=sys.stderr)
+
+    if not commits:
+        return [], "No changes to commit (no files changed for any module)"
+
+    return commits, None
+
+
 # ============================================================================
 # GO VERSION MANAGEMENT
 # ============================================================================
@@ -1215,41 +1312,237 @@ def determine_branch_compatibility(repo_go_version, fix_go_required, fork_info):
 
 
 # ============================================================================
+# MODULE PATH VALIDATION AND DISCOVERY
+# ============================================================================
+
+def discover_staging_modules(repo_path):
+    """
+    Discover all Go modules under staging/ directory.
+
+    Args:
+        repo_path: Root repository path
+
+    Returns: List of relative paths to staging modules (e.g., ['staging/src/k8s.io/api', ...])
+    """
+    staging_dir = repo_path / "staging"
+
+    if not staging_dir.exists() or not staging_dir.is_dir():
+        return []
+
+    staging_modules = []
+
+    # Walk through staging directory to find all go.mod files
+    for root, dirs, files in os.walk(staging_dir):
+        if "go.mod" in files:
+            # Convert absolute path to relative path from repo root
+            rel_path = Path(root).relative_to(repo_path)
+            staging_modules.append(str(rel_path))
+
+    # Sort for consistent ordering
+    staging_modules.sort()
+
+    return staging_modules
+
+
+def expand_module_paths(repo_path, module_paths):
+    """
+    Expand module paths, discovering staging subdirectories if 'staging' is specified.
+
+    Args:
+        repo_path: Root repository path
+        module_paths: List of module paths (may contain 'staging' or 'staging/subdir')
+
+    Returns: (expanded_paths, has_staging)
+        - expanded_paths: List of module paths with staging/* replaced by actual subdirs
+        - has_staging: True if any staging module is present (triggers per-module commits)
+    """
+    expanded_paths = []
+    has_staging = False
+
+    for path in module_paths:
+        if path == 'staging':
+            # Magic keyword: auto-discover all staging modules
+            has_staging = True
+            staging_modules = discover_staging_modules(repo_path)
+            if staging_modules:
+                expanded_paths.extend(staging_modules)
+                print(f"[INFO] Discovered {len(staging_modules)} modules in staging/", file=sys.stderr)
+                for sm in staging_modules:
+                    print(f"  → {sm}", file=sys.stderr)
+            else:
+                print(f"[WARNING] No staging modules found in staging/", file=sys.stderr)
+        else:
+            # Check if this is a staging path (starts with 'staging/')
+            if path.startswith('staging/'):
+                has_staging = True
+            expanded_paths.append(path)
+
+    return expanded_paths, has_staging
+
+
+def validate_module_paths(repo_path, module_paths):
+    """
+    Validate that go.mod exists in all specified module paths.
+
+    Args:
+        repo_path: Root repository path
+        module_paths: List of relative paths to validate (e.g., ['.', 'cmd', 'tools'])
+
+    Returns: (success, invalid_paths)
+        - success: True if all paths have go.mod, False otherwise
+        - invalid_paths: List of paths that failed validation (with reason)
+    """
+    invalid_paths = []
+
+    for rel_path in module_paths:
+        module_full_path = repo_path / rel_path
+        go_mod_file = module_full_path / "go.mod"
+
+        # Check if directory exists
+        if not module_full_path.exists():
+            invalid_paths.append({
+                "path": rel_path,
+                "reason": f"Directory does not exist: {module_full_path}"
+            })
+            continue
+
+        # Check if it's a directory
+        if not module_full_path.is_dir():
+            invalid_paths.append({
+                "path": rel_path,
+                "reason": f"Not a directory: {module_full_path}"
+            })
+            continue
+
+        # Check if go.mod exists
+        if not go_mod_file.exists():
+            invalid_paths.append({
+                "path": rel_path,
+                "reason": f"go.mod not found at: {module_full_path}"
+            })
+            continue
+
+    if invalid_paths:
+        return False, invalid_paths
+
+    return True, []
+
+
+# ============================================================================
 # FIX APPLICATION
 # ============================================================================
 
-def apply_go_get(repo_path, module, version, go_bin):
-    """Apply fix using go get."""
-    success, _, stderr = run(f"{go_bin} get {module}@{version}", repo_path)
+def apply_go_get(module_path, module, version, go_bin):
+    """Apply fix using go get at a specific module path."""
+    success, _, stderr = run(f"{go_bin} get {module}@{version}", module_path)
     if not success:
         return False, f"go get failed: {stderr}"
     return True, None
 
 
-def apply_go_replace(repo_path, module, fork_name, fork_version):
-    """Apply fix using go mod edit -replace."""
+def apply_go_replace(module_path, module, fork_name, fork_version):
+    """Apply fix using go mod edit -replace at a specific module path."""
     replacement = f"github.com/openshift-sustaining/{fork_name}@{fork_version}"
-    success, _, stderr = run(f"go mod edit -replace {module}={replacement}", repo_path)
+    success, _, stderr = run(f"go mod edit -replace {module}={replacement}", module_path)
     if not success:
         return False, f"go mod edit failed: {stderr}"
     return True, None
 
 
-def run_go_tidy_and_vendor(repo_path, go_bin):
-    """Run go mod tidy and go mod vendor (if vendor/ exists)."""
+def run_go_tidy_and_vendor(module_path, go_bin):
+    """Run go mod tidy and go mod vendor (if vendor/ exists) at a specific module path."""
     # Tidy
-    success, _, stderr = run(f"{go_bin} mod tidy", repo_path)
+    success, _, stderr = run(f"{go_bin} mod tidy", module_path)
     if not success:
         return False, False, f"go mod tidy failed: {stderr}"
 
     # Vendor (if directory exists)
-    has_vendor = (repo_path / "vendor").exists()
+    has_vendor = (module_path / "vendor").exists()
     if has_vendor:
-        success, _, stderr = run(f"{go_bin} mod vendor", repo_path)
+        success, _, stderr = run(f"{go_bin} mod vendor", module_path)
         if not success:
             return False, has_vendor, f"go mod vendor failed: {stderr}"
 
     return True, has_vendor, None
+
+
+def apply_fix_to_module_paths(repo_path, module_paths, module, fix_version, method, go_bin, fork_info=None):
+    """
+    Apply CVE fix to multiple Go modules within a repository.
+
+    Processes modules sequentially: submodules first, then root (.) last.
+    For each module, runs: go get/go mod edit → go mod tidy → go mod vendor
+
+    Args:
+        repo_path: Root path of the repository
+        module_paths: List of relative paths to module directories (e.g., ['.', 'cmd', 'tools'])
+                     Root ('.') is always included by default
+        module: Module name to fix (e.g., golang.org/x/net)
+        fix_version: Version to apply
+        method: "get" or "replace"
+        go_bin: Path to Go binary
+        fork_info: Fork information dict (if method is "replace")
+
+    Returns: (success, results_by_path, overall_has_vendor, error)
+        - results_by_path: dict mapping module_path -> {"success": bool, "has_vendor": bool}
+        - overall_has_vendor: True if any module has vendor/
+    """
+    results = {}
+    overall_has_vendor = False
+
+    # Sort module paths: submodules first (alphabetically), root ('.') last
+    sorted_paths = sorted(module_paths, key=lambda p: (p == '.', p))
+
+    print(f"[INFO] Applying fix to {len(sorted_paths)} module(s): {', '.join(sorted_paths)}", file=sys.stderr)
+
+    for idx, rel_path in enumerate(sorted_paths, 1):
+        module_full_path = repo_path / rel_path
+        display_path = "root" if rel_path == "." else rel_path
+
+        print(f"\n[INFO] Module {idx}/{len(sorted_paths)}: Processing '{display_path}'", file=sys.stderr)
+
+        # Apply fix based on method
+        if method == "get":
+            print(f"  → Running: go get {module}@{fix_version}", file=sys.stderr)
+            success, error = apply_go_get(module_full_path, module, fix_version, go_bin)
+            if not success:
+                print(f"[ERROR] Module {idx}/{len(sorted_paths)} ({display_path}): {error}", file=sys.stderr)
+                results[rel_path] = {"success": False, "error": error}
+                return False, results, overall_has_vendor, error
+            print(f"  ✓ go get completed", file=sys.stderr)
+
+        elif method == "replace":
+            fork_name = fork_info["name"]
+            fork_version = fork_info["version"]
+            fork_path = f"github.com/openshift-sustaining/{fork_name}@{fork_version}"
+            print(f"  → Running: go mod edit -replace {module}={fork_path}", file=sys.stderr)
+            success, error = apply_go_replace(module_full_path, module, fork_name, fork_version)
+            if not success:
+                print(f"[ERROR] Module {idx}/{len(sorted_paths)} ({display_path}): {error}", file=sys.stderr)
+                results[rel_path] = {"success": False, "error": error}
+                return False, results, overall_has_vendor, error
+            print(f"  ✓ go mod replace completed", file=sys.stderr)
+
+        # Run go mod tidy and vendor for this module
+        print(f"  → Running: go mod tidy", file=sys.stderr)
+        success, has_vendor, error = run_go_tidy_and_vendor(module_full_path, go_bin)
+        if not success:
+            print(f"[ERROR] Module {idx}/{len(sorted_paths)} ({display_path}): {error}", file=sys.stderr)
+            results[rel_path] = {"success": False, "error": error}
+            return False, results, overall_has_vendor, error
+
+        print(f"  ✓ go mod tidy completed", file=sys.stderr)
+        if has_vendor:
+            print(f"  ✓ go mod vendor completed", file=sys.stderr)
+        else:
+            print(f"  ⊘ go mod vendor skipped (no vendor/ directory)", file=sys.stderr)
+
+        results[rel_path] = {"success": True, "has_vendor": has_vendor}
+        if has_vendor:
+            overall_has_vendor = True
+
+    print(f"\n[SUCCESS] All {len(sorted_paths)} module(s) processed successfully", file=sys.stderr)
+    return True, results, overall_has_vendor, None
 
 
 def build_commit_message(module, version, cve_ids, method, fork_name=None, ocpbugs=None):
@@ -1450,6 +1743,23 @@ Examples:
            --branches 4.16 \\
            --separate-vendor-commits
 
+  # Multi-module repository (apply fix to root and submodules)
+  %(prog)s --repo github.com/openshift/hypershift \\
+           --vuln-pkg golang.org/x/crypto \\
+           --fixed-version v0.48.0 \\
+           --cve-ids CVE-2025-12345 \\
+           --branches 4.16,4.17 \\
+           --module-paths cmd,tools,api
+
+  # Repository with staging directory (creates separate commit per module)
+  %(prog)s --repo github.com/openshift/kubernetes \\
+           --vuln-pkg golang.org/x/net \\
+           --fixed-version v0.38.0 \\
+           --cve-ids CVE-2025-22869 \\
+           --branches 4.16 \\
+           --module-paths staging
+  # This discovers all modules under staging/ and creates separate commits
+
   # Smart fallback: same URL works even if already cloned
   %(prog)s --repo github.com/openshift/installer  # Uses ./installer if exists
         """
@@ -1523,6 +1833,17 @@ Examples:
              "With this flag: selects EARLIEST fork release (legacy behavior)."
     )
 
+    parser.add_argument(
+        "--module-paths",
+        required=False,
+        default=None,
+        help="Comma-separated list of additional Go module paths within the repository. "
+             "Root module ('.') is always included automatically. "
+             "Formats: 'cmd,tools,api' (normal modules), 'staging' (auto-discover all), "
+             "'staging/olm,staging/api' (specific staging modules). "
+             "Any path starting with 'staging/' triggers per-module commits."
+    )
+
     args = parser.parse_args()
 
     # Post-process arguments
@@ -1561,6 +1882,17 @@ Examples:
                 processed_bugs.append(f"OCPBUGS-{bug_id}")
         args.ocpbugs = processed_bugs
 
+    # Process module paths
+    # Always include root ('.') by default
+    module_paths = ['.']
+    if args.module_paths:
+        additional_paths = [p.strip() for p in args.module_paths.split(",")]
+        # Add additional paths, avoiding duplicates
+        for path in additional_paths:
+            if path and path not in module_paths:
+                module_paths.append(path)
+    args.module_paths = module_paths
+
     return args
 
 
@@ -1573,6 +1905,7 @@ def main():
     branches = args.branches
     ocpbugs = args.ocpbugs
     separate_vendor = args.separate_vendor_commits
+    module_paths = args.module_paths
 
     # ============================================================================
     # REPOSITORY SETUP PHASE
@@ -1828,6 +2161,37 @@ def main():
         print(f"  → Go version installed and set: {repo_go}", file=sys.stderr)
 
         # ==========================================
+        # STEP 1b: Expand module paths (discover staging modules if needed)
+        # ==========================================
+        print(f"[INFO] Step 1b: Expanding module paths", file=sys.stderr)
+        expanded_module_paths, has_staging = expand_module_paths(local_path, module_paths)
+
+        if has_staging:
+            print(f"[SUCCESS] Step 1b complete: Expanded module paths (staging detected)", file=sys.stderr)
+            print(f"  → Total modules: {len(expanded_module_paths)}", file=sys.stderr)
+        else:
+            print(f"[SUCCESS] Step 1b complete: Using specified module paths", file=sys.stderr)
+            print(f"  → Total modules: {len(expanded_module_paths)}", file=sys.stderr)
+
+        # ==========================================
+        # STEP 1c: Validate module paths
+        # ==========================================
+        print(f"[INFO] Step 1c: Validating Go module paths", file=sys.stderr)
+        success, invalid_paths = validate_module_paths(local_path, expanded_module_paths)
+        if not success:
+            print(f"[ERROR] Step 1c failed: Invalid module paths detected", file=sys.stderr)
+            for invalid in invalid_paths:
+                print(f"  ✗ {invalid['path']}: {invalid['reason']}", file=sys.stderr)
+            error_msg = f"Module path validation failed: {len(invalid_paths)} invalid path(s)"
+            print(json.dumps({"error": error_msg}))
+            sys.exit(1)
+
+        print(f"[SUCCESS] Step 1c complete: All module paths validated", file=sys.stderr)
+        for path in expanded_module_paths:
+            display_path = "root" if path == "." else path
+            print(f"  ✓ {display_path}: go.mod exists", file=sys.stderr)
+
+        # ==========================================
         # STEP 2: Check compatibility and determine if fork is needed
         # ==========================================
         print(f"[INFO] Step 2: Checking Go version compatibility", file=sys.stderr)
@@ -1966,10 +2330,10 @@ def main():
             branch_data["fork"] = fork_info
 
         # ==========================================
-        # STEP 4: Apply fix if not blocked
+        # STEP 4: Apply fix to all module paths if not blocked
         # ==========================================
         if status != "BLOCKED":
-            print(f"[INFO] Step 4: Applying fix using method: {details['method']}", file=sys.stderr)
+            print(f"[INFO] Step 4: Applying fix to {len(expanded_module_paths)} module(s) using method: {details['method']}", file=sys.stderr)
 
             # Checkout this branch's working branch
             success, _, stderr = run(f"git checkout {branch_data['working_branch']}", local_path)
@@ -1980,56 +2344,70 @@ def main():
 
             method = details["method"]
 
-            # Apply fix
+            # Determine version and fork info based on method
             if method == "get":
-                success, error = apply_go_get(local_path, module, fix_version, go_bin)
-                if not success:
-                    print(f"[ERROR] Step 4 failed: {error}", file=sys.stderr)
-                    branch_data["error"] = error
-                    results.append(branch_data)
-                    continue
-
                 version_used = fix_version
                 fork_name_used = None
-                print(f"[SUCCESS] Step 4 complete: Applied go get successfully", file=sys.stderr)
-                print(f"  → Command: go get {module}@{fix_version}", file=sys.stderr)
-
+                fork_info_for_apply = None
             elif method == "replace":
-                fork_version = details["fork_version"]
+                version_used = details["fork_version"]
                 fork_name_used = fork_info["name"]
-                success, error = apply_go_replace(local_path, module, fork_name_used, fork_version)
-                if not success:
-                    print(f"[ERROR] Step 4 failed: {error}", file=sys.stderr)
-                    branch_data["error"] = error
-                    results.append(branch_data)
-                    continue
-
-                version_used = fork_version
-                print(f"[SUCCESS] Step 4 complete: Applied go mod replace successfully", file=sys.stderr)
-                print(f"  → Replaced: {module}", file=sys.stderr)
-                print(f"  → With fork: github.com/openshift-sustaining/{fork_name_used}@{fork_version}", file=sys.stderr)
-
-            # ==========================================
-            # STEP 5: Run go mod tidy and vendor
-            # ==========================================
-            print(f"[INFO] Step 5: Running go mod tidy and go mod vendor", file=sys.stderr)
-            success, has_vendor, error = run_go_tidy_and_vendor(local_path, go_bin)
-            if not success:
-                print(f"[ERROR] Step 5 failed: {error}", file=sys.stderr)
+                fork_info_for_apply = fork_info
+            else:
+                # Unknown method
+                error = f"Unknown fix method: {method}"
+                print(f"[ERROR] Step 4 failed: {error}", file=sys.stderr)
                 branch_data["error"] = error
                 results.append(branch_data)
                 continue
 
-            print(f"[SUCCESS] Step 5 complete: Dependencies updated", file=sys.stderr)
-            print(f"  → go mod tidy: ✓", file=sys.stderr)
-            print(f"  → go mod vendor: {'✓' if has_vendor else 'N/A (no vendor/ directory)'}", file=sys.stderr)
+            # Apply fix to all module paths (includes go get/replace, go mod tidy, go mod vendor)
+            success, results_by_path, has_vendor, error = apply_fix_to_module_paths(
+                local_path,
+                expanded_module_paths,
+                module,
+                version_used,
+                method,
+                go_bin,
+                fork_info_for_apply
+            )
+
+            if not success:
+                print(f"[ERROR] Step 4 failed: {error}", file=sys.stderr)
+                branch_data["error"] = error
+                branch_data["module_results"] = results_by_path
+                results.append(branch_data)
+                continue
+
+            # Store module-level results
+            branch_data["module_results"] = results_by_path
+
+            print(f"[SUCCESS] Step 4 complete: Fix applied to all {len(expanded_module_paths)} module(s)", file=sys.stderr)
 
             # ==========================================
             # STEP 6: Create commit(s)
             # ==========================================
             print(f"[INFO] Step 6: Creating Git commit(s)", file=sys.stderr)
-            commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs)
-            commit_hashes, error = commit_changes(local_path, commit_msg, has_vendor, separate_vendor)
+
+            # Choose commit strategy based on whether staging modules are present
+            if has_staging:
+                # Staging detected: create separate commit for each module
+                print(f"[INFO] Staging modules detected: creating separate commit for each module", file=sys.stderr)
+                commit_hashes, error = commit_changes_per_module(
+                    local_path,
+                    expanded_module_paths,
+                    module,
+                    version_used,
+                    cve_ids,
+                    method,
+                    fork_name_used,
+                    ocpbugs
+                )
+            else:
+                # No staging: use standard commit strategy (single or vendor-separate)
+                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs)
+                commit_hashes, error = commit_changes(local_path, commit_msg, has_vendor, separate_vendor)
+
             if error:
                 print(f"[ERROR] Step 6 failed: {error}", file=sys.stderr)
                 branch_data["error"] = error
@@ -2038,16 +2416,15 @@ def main():
 
             # Store commits (as list for consistency, single or multiple)
             branch_data["commits"] = commit_hashes
-            branch_data["commit_message"] = commit_msg
-
-            print(f"[SUCCESS] Step 6 complete: Commit(s) created", file=sys.stderr)
-            if len(commit_hashes) == 1:
-                print(f"  → Commit hash: {commit_hashes[0]}", file=sys.stderr)
-                print(f"  → Message: {commit_msg}", file=sys.stderr)
+            if has_staging:
+                branch_data["commit_message"] = "Per-module commits (staging detected)"
             else:
-                print(f"  → Commits created: {len(commit_hashes)}", file=sys.stderr)
-                for i, commit_hash in enumerate(commit_hashes, 1):
-                    print(f"  → Commit {i}: {commit_hash}", file=sys.stderr)
+                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs)
+                branch_data["commit_message"] = commit_msg
+
+            print(f"[SUCCESS] Step 6 complete: {len(commit_hashes)} commit(s) created", file=sys.stderr)
+            for i, commit_hash in enumerate(commit_hashes, 1):
+                print(f"  → Commit {i}: {commit_hash}", file=sys.stderr)
         else:
             print(f"[BLOCKED] Cannot proceed: {details.get('reason')}", file=sys.stderr)
 
