@@ -163,6 +163,7 @@ export GITHUB_ORG=openshift-sustaining
 | `--cve-ids` | No* | Comma-separated CVE IDs (e.g., `CVE-2025-22869,CVE-2025-22870`) |
 | `--branches` | No* | Comma-separated release versions (e.g., `4.15,4.16,4.17`) |
 | `--ocpbugs` | No | Comma-separated JIRA OCPBUGS IDs for commit message prefix |
+| `--append-commit-message` (alias `--commit-message`) | No | Additional content appended as a new paragraph to every commit message groc creates |
 | `--separate-vendor-commits` | No | Create separate commits for vendor/ and go.mod/go.sum |
 | `--min-fork-version` | No | Use earliest fork version instead of latest security patch (default: latest) |
 
