@@ -589,7 +589,7 @@ def commit_changes(repo_path, commit_message, has_vendor, separate_vendor=False)
     return commits, None
 
 
-def commit_changes_per_module(repo_path, module_paths, module, version, cve_ids, method, fork_name=None, ocpbugs=None):
+def commit_changes_per_module(repo_path, module_paths, module, version, cve_ids, method, fork_name=None, ocpbugs=None, extra_message=None):
     """
     Create separate commits for each module (used for staging modules).
 
@@ -602,6 +602,7 @@ def commit_changes_per_module(repo_path, module_paths, module, version, cve_ids,
         method: "get" or "replace"
         fork_name: Fork name if method is "replace"
         ocpbugs: Optional JIRA bug IDs
+        extra_message: Optional additional content appended to each commit message
 
     Returns: (commit_hashes, error) where commit_hashes is a list of commit hashes
     """
@@ -627,6 +628,9 @@ def commit_changes_per_module(repo_path, module_paths, module, version, cve_ids,
         if ocpbugs:
             bug_prefix = ",".join(ocpbugs)
             msg = f"{bug_prefix}: {msg}"
+
+        # Append any user-provided additional content
+        msg = append_to_commit_message(msg, extra_message)
 
         # Build list of files to commit for this module
         if module_path == ".":
@@ -1545,12 +1549,27 @@ def apply_fix_to_module_paths(repo_path, module_paths, module, fix_version, meth
     return True, results, overall_has_vendor, None
 
 
-def build_commit_message(module, version, cve_ids, method, fork_name=None, ocpbugs=None):
+def append_to_commit_message(commit_message, extra_message):
+    """
+    Append additional user-provided content to a generated commit message.
+
+    The extra content is separated from the generated message by a blank line so
+    multi-line extras render as a distinct paragraph in the final commit body.
+    If extra_message is empty/None, the original message is returned unchanged.
+    """
+    if not extra_message:
+        return commit_message
+    return f"{commit_message}\n\n{extra_message}"
+
+
+def build_commit_message(module, version, cve_ids, method, fork_name=None, ocpbugs=None, extra_message=None):
     """
     Build commit message based on fix method.
 
     If ocpbugs is provided, prefixes message with JIRA ticket IDs:
     "OCPBUGS-12345,OCPBUGS-67890: <message>"
+
+    If extra_message is provided, it is appended to the end of the message.
     """
     cve_list = ", ".join(cve_ids)
 
@@ -1565,9 +1584,10 @@ def build_commit_message(module, version, cve_ids, method, fork_name=None, ocpbu
     # Prefix with OCPBUGS IDs if provided
     if ocpbugs:
         bug_prefix = ",".join(ocpbugs)
-        return f"{bug_prefix}: {msg}"
+        msg = f"{bug_prefix}: {msg}"
 
-    return msg
+    # Append any user-provided additional content
+    return append_to_commit_message(msg, extra_message)
 
 
 # ============================================================================
@@ -1743,6 +1763,14 @@ Examples:
            --branches 4.16 \\
            --separate-vendor-commits
 
+  # Append extra content to the generated commit message
+  %(prog)s --repo github.com/openshift/installer \\
+           --vuln-pkg golang.org/x/net \\
+           --fixed-version v0.38.0 \\
+           --cve-ids CVE-2025-22869 \\
+           --branches 4.16 \\
+           --append-commit-message "Required for CVE remediation."
+
   # Multi-module repository (apply fix to root and submodules)
   %(prog)s --repo github.com/openshift/hypershift \\
            --vuln-pkg golang.org/x/crypto \\
@@ -1815,6 +1843,17 @@ Examples:
         help="Optional comma-separated list of JIRA OCPBUGS IDs to prefix commit messages "
              "(e.g., 12345,67890 or OCPBUGS-12345,OCPBUGS-67890). "
              "If provided, commit message will be: 'OCPBUGS-xxxxx,OCPBUGS-yyyyy: <message>'"
+    )
+
+    parser.add_argument(
+        "--append-commit-message",
+        "--commit-message",
+        dest="append_commit_message",
+        required=False,
+        default=None,
+        help="Additional message to append to every commit message groc creates. "
+             "The content is added as a new paragraph at the end of the generated message. "
+             "(e.g., --append-commit-message \"This change is required for CVE remediation.\")"
     )
 
     parser.add_argument(
@@ -1906,6 +1945,7 @@ def main():
     ocpbugs = args.ocpbugs
     separate_vendor = args.separate_vendor_commits
     module_paths = args.module_paths
+    extra_message = args.append_commit_message
 
     # ============================================================================
     # REPOSITORY SETUP PHASE
@@ -2401,11 +2441,12 @@ def main():
                     cve_ids,
                     method,
                     fork_name_used,
-                    ocpbugs
+                    ocpbugs,
+                    extra_message
                 )
             else:
                 # No staging: use standard commit strategy (single or vendor-separate)
-                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs)
+                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs, extra_message)
                 commit_hashes, error = commit_changes(local_path, commit_msg, has_vendor, separate_vendor)
 
             if error:
@@ -2419,7 +2460,7 @@ def main():
             if has_staging:
                 branch_data["commit_message"] = "Per-module commits (staging detected)"
             else:
-                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs)
+                commit_msg = build_commit_message(module, version_used, cve_ids, method, fork_name_used, ocpbugs, extra_message)
                 branch_data["commit_message"] = commit_msg
 
             print(f"[SUCCESS] Step 6 complete: {len(commit_hashes)} commit(s) created", file=sys.stderr)
